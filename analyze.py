@@ -114,7 +114,15 @@ def visual_metrics(path, scenes):
 def loudness(path):
     r = subprocess.run([FFMPEG, "-nostats", "-i", path, "-af", "ebur128=peak=true", "-f", "null", "-"],
                        capture_output=True, text=True)
-    summary = r.stderr[r.stderr.rfind("Summary:"):]  # the earlier "I:" lines are momentary, not the integrated value
+    return parse_loudness(r.stderr)
+
+
+def parse_loudness(stderr):
+    """Read the final ebur128 summary, ignoring earlier momentary readings."""
+    start = stderr.rfind("Summary:")
+    if start == -1:
+        return None
+    summary = stderr[start:]
     m = re.search(r"I:\s+(-?[\d.]+) LUFS.*?LRA:\s+([\d.]+) LU", summary, re.S)
     return {"lufs": float(m.group(1)), "lra": float(m.group(2))} if m else None
 
@@ -137,6 +145,22 @@ def transcribe(path, folder, model_name, language):
             words.append({"t0": round(w.start, 2), "t1": round(w.end, 2), "w": w.word.strip()})
     os.remove(wav)
     return words, phrases, info.language
+
+
+def speech_metrics(words, duration, language):
+    if not words:
+        return {}
+    span = words[-1]["t1"] - words[0]["t0"]
+    pauses = sum(1 for x, y in zip(words, words[1:]) if y["t0"] - x["t1"] >= 0.2)
+    return {
+        "language": language,
+        "words": len(words),
+        "wpm": round(len(words) / span * 60),
+        "first_word_s": words[0]["t0"],
+        "pauses_0.2s_or_more": pauses,
+        "silent_tail_s": round(duration - words[-1]["t1"], 2),
+        "hook_3s": " ".join(w["w"] for w in words if w["t0"] < 3),
+    }
 
 
 def contact_sheet(path, scenes, duration, out, max_cols=8):
@@ -195,14 +219,7 @@ def main():
     if info["has_audio"] and not a.no_audio:
         audio = loudness(video)
         words, phrases, language = transcribe(video, base, a.model, a.language)
-    speech = {}
-    if words:
-        span = words[-1]["t1"] - words[0]["t0"]
-        pauses = sum(1 for x, y in zip(words, words[1:]) if y["t0"] - x["t1"] >= 0.2)
-        speech = {"language": language, "words": len(words), "wpm": round(len(words) / span * 60),
-                  "first_word_s": words[0]["t0"], "pauses_0.2s_or_more": pauses,
-                  "silent_tail_s": round(dur - words[-1]["t1"], 2),
-                  "hook_3s": " ".join(w["w"] for w in words if w["t0"] < 3)}
+    speech = speech_metrics(words, dur, language)
     report = {"source": a.source, "video": video.replace("\\", "/"), "info": info, "pace": pace, "visual": vis,
               "audio": audio, "speech": speech, "scenes": scenes, "transcript": phrases}
     with open(os.path.join(base, "report.json"), "w", encoding="utf-8") as fh:
